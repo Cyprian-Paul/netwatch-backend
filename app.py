@@ -2,7 +2,7 @@ from flask import Flask, request, jsonify
 from flask_cors import CORS
 from flask_jwt_extended import JWTManager, create_access_token, jwt_required, get_jwt_identity
 from werkzeug.security import generate_password_hash, check_password_hash
-import sqlite3, subprocess, socket, platform, threading, datetime, os, json
+import sqlite3, subprocess, socket, platform, threading, datetime, os, json, re
 
 app = Flask(__name__)
 app.config['JWT_SECRET_KEY'] = os.environ.get('JWT_SECRET', 'netwatch-secret-change-in-prod')
@@ -69,7 +69,6 @@ def init_db():
             created_at TEXT DEFAULT (datetime('now'))
         );
     ''')
-    # Seed admin user if not exists
     existing = c.execute("SELECT id FROM users WHERE username='admin'").fetchone()
     if not existing:
         c.execute("INSERT INTO users (username, email, password_hash, role) VALUES (?,?,?,?)",
@@ -91,7 +90,30 @@ def log_event(event_type, severity, message, source_ip=None, device_id=None, use
     conn.commit()
     conn.close()
 
-# ─── AUTH ───────────────────────────────────────────────
+@app.route('/api/auth/register', methods=['POST'])
+def register():
+    data = request.json
+    username = data.get('username', '').strip()
+    email = data.get('email', '').strip()
+    password = data.get('password', '')
+    if not username or not email or not password:
+        return jsonify({'error': 'All fields are required'}), 400
+    if len(password) < 6:
+        return jsonify({'error': 'Password must be at least 6 characters'}), 400
+    if not re.match(r'^[a-zA-Z0-9_]+$', username):
+        return jsonify({'error': 'Username can only contain letters, numbers, and underscores'}), 400
+    conn = get_db()
+    try:
+        conn.execute("INSERT INTO users (username, email, password_hash, role) VALUES (?,?,?,?)",
+            (username, email, generate_password_hash(password), 'viewer'))
+        conn.commit()
+        log_event('user_registered', 'info', f"New user registered: {username}")
+    except sqlite3.IntegrityError:
+        return jsonify({'error': 'Username or email already exists'}), 409
+    finally:
+        conn.close()
+    return jsonify({'message': 'Account created successfully'})
+
 @app.route('/api/auth/login', methods=['POST'])
 def login():
     data = request.json
@@ -117,7 +139,6 @@ def me():
         return jsonify({'error': 'User not found'}), 404
     return jsonify(dict(user))
 
-# ─── DASHBOARD STATS ────────────────────────────────────
 @app.route('/api/stats', methods=['GET'])
 @jwt_required()
 def stats():
@@ -140,7 +161,6 @@ def stats():
         'recent_events': [dict(e) for e in recent_events]
     })
 
-# ─── DEVICES ────────────────────────────────────────────
 @app.route('/api/devices', methods=['GET'])
 @jwt_required()
 def get_devices():
@@ -203,7 +223,6 @@ def ping_device(device_id):
         status = 'offline'
         if result.returncode == 0:
             status = 'online'
-            import re
             match = re.search(r'(?:time=|avg[^=]+=\s*)(\d+\.?\d*)', output)
             if match:
                 latency = float(match.group(1))
@@ -218,7 +237,6 @@ def ping_device(device_id):
     except Exception as e:
         return jsonify({'error': str(e)}), 500
 
-# ─── PORT SCANNER ────────────────────────────────────────
 @app.route('/api/scan/ports', methods=['POST'])
 @jwt_required()
 def scan_ports():
@@ -267,7 +285,6 @@ def scan_ports():
     log_event('port_scan', 'info', f"Port scan on {target_ip} ({start_port}-{end_port}): {len(open_ports)} open", target_ip, None, identity['id'])
     return jsonify({'target_ip': target_ip, 'open_ports': open_ports, 'total_open': len(open_ports)})
 
-# ─── EVENTS ─────────────────────────────────────────────
 @app.route('/api/events', methods=['GET'])
 @jwt_required()
 def get_events():
@@ -282,7 +299,6 @@ def get_events():
     conn.close()
     return jsonify([dict(e) for e in events])
 
-# ─── USERS ───────────────────────────────────────────────
 @app.route('/api/users', methods=['GET'])
 @jwt_required()
 def get_users():
@@ -334,7 +350,6 @@ def delete_user(user_id):
     log_audit(identity['id'], identity['username'], 'DELETE_USER', str(user_id), request.remote_addr)
     return jsonify({'message': 'User deleted'})
 
-# ─── AUDIT LOG ───────────────────────────────────────────
 @app.route('/api/audit', methods=['GET'])
 @jwt_required()
 def get_audit():
